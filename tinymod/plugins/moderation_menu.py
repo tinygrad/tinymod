@@ -1,14 +1,24 @@
-from hata import Client, Guild, Permission, Role
+import discord
+from discord.ext import commands
 
-TinyMod: Client
-GUILD: Guild
-ADMIN_ROLE: Role
+from tinymod.bot import TinyMod
 
-@TinyMod.interactions(guild=GUILD, show_for_invoking_user_only=True, target="user")
-async def softkick(client, event, user):
-  """Bans a user, then unbans them, deleting their messages in the process."""
-  if not event.user.has_role(ADMIN_ROLE): return
-  await client.guild_ban_add(event.guild, user, delete_message_duration=604800, reason="Softkick")
-  await client.guild_ban_delete(event.guild, user, reason="Softkick")
-  return f"{user:f} has been softkicked."
 
+class ModerationMenu(commands.Cog):
+  def __init__(self, bot: TinyMod):
+    self.bot = bot
+
+  @commands.user_command(name="softkick")
+  async def softkick(self, ctx: discord.ApplicationContext, user: discord.Member):
+    """Ban then unban a user, deleting their recent messages."""
+    if ctx.user.get_role(self.bot.admin_role_id) is None:
+      await ctx.respond("You must be an admin to use this command.", ephemeral=True)
+      return
+    await ctx.defer(ephemeral=True)
+    await user.ban(delete_message_seconds=604800, reason="Softkick")
+    await user.unban(reason="Softkick")
+    await ctx.edit(content=f"{user.mention} has been softkicked.")
+
+
+def setup(bot: TinyMod):
+  bot.add_cog(ModerationMenu(bot))

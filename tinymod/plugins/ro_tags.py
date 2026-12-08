@@ -1,25 +1,33 @@
-from hata import Client, Guild
+import pathlib
 
-import os, pathlib
+import discord
+from discord.ext import commands
 
-from hata.ext.slash import abort
+from tinymod.bot import TinyMod
 
-TinyMod: Client
-GUILD: Guild
 
-# load all tags from the tags folder
-TAGS = {}
-for file in (pathlib.Path(__file__).parent.parent.parent / "assets/ro_tags/").iterdir():
-  TAGS[file.stem] = file.read_text()
-TAG_NAMES = list(TAGS)
+TAGS_DIRECTORY = pathlib.Path(__file__).parent.parent.parent / "assets" / "ro_tags"
+TAGS = {file.stem: file.read_text(encoding="utf-8") for file in sorted(TAGS_DIRECTORY.iterdir()) if file.is_file()}
+TAG_NAMES = tuple(TAGS)
 
-@TinyMod.interactions(guild=GUILD)
-async def tags(tag: ("str", "Tag to send")):
-  """Sends a short snippet of information."""
-  if tag not in TAGS: abort(f"Tag `{tag}` not found.")
-  return TAGS[tag]
 
-@tags.autocomplete("tag")
-async def tags_autocomplete(value):
-  if value is None: return TAG_NAMES[:25]
-  return [tag for tag in TAG_NAMES if tag.startswith(value.casefold())]
+async def tags_autocomplete(ctx: discord.AutocompleteContext):
+  value = (ctx.value or "").casefold()
+  return [tag for tag in TAG_NAMES if tag.startswith(value)][:25]
+
+
+class RoTags(commands.Cog):
+  @commands.slash_command(description="Sends a short snippet of information.")
+  async def tags(
+    self,
+    ctx: discord.ApplicationContext,
+    tag: discord.Option(str, "Tag to send", autocomplete=tags_autocomplete),
+  ):
+    if tag not in TAGS:
+      await ctx.respond(f"Tag `{tag}` not found.", ephemeral=True)
+      return
+    await ctx.respond(TAGS[tag])
+
+
+def setup(bot: TinyMod):
+  bot.add_cog(RoTags())

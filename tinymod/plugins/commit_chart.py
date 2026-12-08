@@ -1,94 +1,91 @@
-from hata import Client, Guild, Channel, Role, KOKORO
-from hata.ext.slash import InteractionResponse
-from scarletio import get_event_loop
-
-import logging, os, sys
-from pathlib import Path
+import asyncio
+import contextlib
+import logging
+import os
+import sys
 from datetime import datetime, timezone
+from pathlib import Path
 
-TinyMod: Client
-GUILD: Guild
-ADMIN_ROLE: Role
+import discord
+from discord.ext import commands
 
-REPO_DIR = Path("persist") / "tinygrad"
-REPO = "https://github.com/tinygrad/tinygrad.git"
+from tinymod.bot import TinyMod
+from tinymod.common.repository import REPO_DIR, ensure_tinygrad_repo, run_process
+
+
 WEEKLY_COMMITS_TABLE = Path(__file__).resolve().parents[2] / "tools" / "weekly_commits_table.py"
+CHANNEL_ID = int(os.getenv("CC_CHANNEL_ID", "1215699423527698483"))
+# Sunday 08:00 UTC is Saturday midnight during Pacific standard time.
+POST_WEEKDAY = 6
+POST_HOUR = 8
+POLL_INTERVAL_SECONDS = 60
 
-CHANNEL = Channel.precreate(os.getenv("CC_CHANNEL_ID", 1215699423527698483))
-
-# should post every saturday at 12:00 AM PST
-POST_TIME = {
-  "weekday": 6,
-  "hour": 8,
-}
-LAST_POST_DATE = None
-
-async def git_cmd(*args):
-  p = await get_event_loop().subprocess_shell(f"git {' '.join(args)}", cwd=REPO_DIR)
-  return await p.communicate()
-
-async def ensure_curr_repo():
-  logging.info("Ensuring current repo...")
-  if not REPO_DIR.exists():
-    p = await get_event_loop().subprocess_shell(f"git clone {REPO}", cwd=REPO_DIR.parent)
-    await p.communicate()
-  else:
-    await git_cmd("fetch")
-    await git_cmd("reset", "--hard", "origin/master")
 
 async def get_commit_table():
-  await ensure_curr_repo()
-
-  # run the vendored commit table script and capture output
+  await ensure_tinygrad_repo()
   logging.info("Generating commit table...")
-  p = await get_event_loop().subprocess_exec(sys.executable, str(WEEKLY_COMMITS_TABLE), cwd=REPO_DIR)
-  stdout, _ = await p.communicate()
-  content = stdout.decode()
+  return await run_process(sys.executable, str(WEEKLY_COMMITS_TABLE), cwd=REPO_DIR)
 
-  return content
 
-@TinyMod.interactions(guild=GUILD) # type: ignore
-async def commit_table(client: Client, event):
-  """weekly commits table."""
-  if not event.user.has_role(ADMIN_ROLE): return
-  message = yield "generating commit table..."
+def is_scheduled_time(now: datetime) -> bool:
+  return now.weekday() == POST_WEEKDAY and now.hour == POST_HOUR
 
-  content = await get_commit_table()
 
-  yield InteractionResponse(content=content, message=message)
+class CommitChart(commands.Cog):
+  def __init__(self, bot: TinyMod):
+    self.bot = bot
+    self.last_post_date = None
+    self.loop_task: asyncio.Task | None = None
 
-loop_handle = None
-@TinyMod.events # type: ignore
-async def ready(client: Client):
-  global loop_handle
-  if loop_handle is not None: return
-  step_loop()
+  async def async_setup(self):
+    if self.loop_task is None:
+      self.loop_task = asyncio.create_task(self.run_schedule(), name="weekly-commit-table")
 
-@TinyMod.events # type: ignore
-async def shutdown(client: Client):
-  global loop_handle
-  if loop_handle is None: return
-  loop_handle.cancel()
-  loop_handle = None
+  async def async_teardown(self):
+    if self.loop_task is not None:
+      self.loop_task.cancel()
+      with contextlib.suppress(asyncio.CancelledError):
+        await self.loop_task
+      self.loop_task = None
 
-def step_loop():
-  global loop_handle
-  loop_handle = KOKORO.call_after(10, step_loop)
-  KOKORO.create_task(post_commit_table_on_time())
+  def cog_unload(self):
+    if self.loop_task is not None:
+      self.loop_task.cancel()
 
-async def post_commit_table_on_time():
-  global LAST_POST_DATE
-  now = datetime.now(timezone.utc)
+  async def run_schedule(self):
+    await self.bot.wait_until_ready()
+    while not self.bot.is_closed():
+      try:
+        await self.post_commit_table_on_time()
+      except asyncio.CancelledError:
+        raise
+      except Exception:
+        logging.exception("Failed to post weekly commit table")
+      await asyncio.sleep(POLL_INTERVAL_SECONDS)
 
-  is_scheduled_time = (
-    now.weekday() == POST_TIME["weekday"] and
-    now.hour == POST_TIME["hour"]
-  )
+  async def post_commit_table_on_time(self, now: datetime | None = None):
+    now = now or datetime.now(timezone.utc)
+    if not is_scheduled_time(now) or self.last_post_date == now.date():
+      return False
 
-  if is_scheduled_time and LAST_POST_DATE != now.date():
     logging.info("Posting weekly commit table...")
-    LAST_POST_DATE = now.date()
-
     content = await get_commit_table()
+    channel = self.bot.get_channel(CHANNEL_ID)
+    if channel is None:
+      channel = await self.bot.fetch_channel(CHANNEL_ID)
+    await channel.send(content=content)
+    self.last_post_date = now.date()
+    return True
 
-    await TinyMod.message_create(CHANNEL, content=content)
+  @commands.slash_command(description="Generates the weekly commits table.")
+  async def commit_table(self, ctx: discord.ApplicationContext):
+    if ctx.user.get_role(self.bot.admin_role_id) is None:
+      await ctx.respond("You must be an admin to use this command.", ephemeral=True)
+      return
+    await ctx.respond("generating commit table...")
+    content = await get_commit_table()
+    await ctx.edit(content=content)
+
+
+def setup(bot: TinyMod):
+  bot.add_cog(CommitChart(bot))

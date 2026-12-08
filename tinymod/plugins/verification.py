@@ -1,115 +1,229 @@
-from hata import BUILTIN_EMOJIS, Client, Embed, EmbedField, Emoji, Guild, InteractionEvent, Role, Channel
-from hata.ext.slash import Button, ButtonStyle, InteractionResponse, Row, iter_component_interactions
+import logging
+import random
+import time
 
-import random, logging
+import discord
+from discord.ext import commands
 
-TinyMod: Client
-GUILD: Guild
-ADMIN_ROLE: Role
 
 NUMBER_OF_CLICKS = 3
+VERIFICATION_TIMEOUT = 10
+ROLE_ID = 1068999934516408380
 
-ROLE = Role.precreate(1068999934516408380)
-CHANNEL = Channel.precreate(1069241062616469566)
-VERIFY_EMOJI = Emoji.precreate(1127803062455648316)
-NEXT_EMOJI = Emoji.precreate(1128034829020180541)
-DENY_EMOJI = Emoji.precreate(1128032112486912190)
+VERIFY_EMOJI = discord.PartialEmoji(name="verify", id=1127803062455648316)
+NEXT_EMOJI = discord.PartialEmoji(name="next", id=1128034829020180541)
+DENY_EMOJI = discord.PartialEmoji(name="deny", id=1128032112486912190)
 
-# Start Verify Button
-START_BUTTON = Button("Start Verification", emoji=VERIFY_EMOJI, custom_id="verification.start", style=ButtonStyle.link)
-NEXT_BUTTON = Button("Next", emoji=NEXT_EMOJI, custom_id="verification.next", style=ButtonStyle.gray)
-
-# Randomized Button Based Verification
-RED_BUTTON = Button("Red", emoji=BUILTIN_EMOJIS["red_circle"], custom_id="verification.red", style=ButtonStyle.red)
-GREEN_BUTTON = Button("Green", emoji=BUILTIN_EMOJIS["green_circle"], custom_id="verification.green", style=ButtonStyle.green)
-BLUE_BUTTON = Button("Blue", emoji=BUILTIN_EMOJIS["blue_circle"], custom_id="verification.blue", style=ButtonStyle.blue)
-COMPONENTS = Row(RED_BUTTON, GREEN_BUTTON, BLUE_BUTTON)
 BUTTONS = ["red", "green", "blue"]
 BUTTON_EMOJI = {"red": "🔴", "green": "🟢", "blue": "🔵"}
+BUTTON_STYLES = {
+  "red": discord.ButtonStyle.danger,
+  "green": discord.ButtonStyle.success,
+  "blue": discord.ButtonStyle.primary,
+}
 
-@TinyMod.interactions(guild=GUILD)
-async def init_verify(client: Client, event: InteractionEvent):
-  """Creates the verification button."""
-  # check if the user has the admin role
-  if not event.user.has_role(ADMIN_ROLE): return
-  return InteractionResponse("Click the button below to start the verification process.", components=START_BUTTON)
+logger = logging.getLogger(__name__)
 
-@TinyMod.interactions(custom_id="verification.start", show_for_invoking_user_only=True)
-async def start_verify(client: Client, event: InteractionEvent):
-  await client.interaction_component_acknowledge(event)
-  await client.interaction_followup_message_create(event, "Ensure that you have read and understood everything in <#1068979651336216706>. Then press to continue...", components=NEXT_BUTTON, show_for_invoking_user_only=True)
 
-@TinyMod.interactions(custom_id="verification.next", show_for_invoking_user_only=True)
-async def verify(client: Client, event: InteractionEvent):
-  early_exit = False
-  if not event.user.has_role(ADMIN_ROLE):
-    if event.user.has_role(ROLE):
-      early_exit = True
-      yield "You are already verified!"
+def has_role(member: discord.Member, role_id: int) -> bool:
+  return any(role.id == role_id for role in getattr(member, "roles", ()))
 
-  if not early_exit:
-    # generate a list of buttons that have to be clicked in order
-    buttons = random.choices(BUTTONS, k=NUMBER_OF_CLICKS)
 
-    logging.info(f"Serving verification request from {event.user.full_name} ({event.user.id}) with buttons {buttons}")
+def build_verification_embed(expected: list[str]) -> discord.Embed:
+  embed = discord.Embed(title="Please click on the buttons in the following order")
+  for color in expected:
+    embed.add_field(name=f"{BUTTON_EMOJI[color]} {color.capitalize()}", value="\u200b", inline=True)
+  return embed
 
-    # send the initial verification message
-    embed = Embed("Please click on the buttons in the following order")
-    for button in buttons:
-      embed.add_field(f"{BUTTON_EMOJI[button]} {button.capitalize()}", None, inline=True)
-    yield InteractionResponse("", embed=embed, components=COMPONENTS, event=event)
 
-    failed = False
-    component_interaction = None
+class StartView(discord.ui.View):
+  def __init__(self, bot: commands.Bot, next_view: "NextView | None" = None):
+    super().__init__(timeout=None)
+    self.bot = bot
+    self.next_view = next_view
+
+  @discord.ui.button(
+    label="Start Verification",
+    emoji=VERIFY_EMOJI,
+    custom_id="verification.start",
+    style=discord.ButtonStyle.primary,
+  )
+  async def start(self, button: discord.ui.Button, interaction: discord.Interaction):
+    await interaction.response.defer()
+    next_view = self.next_view if self.next_view is not None else NextView(self.bot)
+    await interaction.followup.send(
+      "Ensure that you have read and understood everything in <#1068979651336216706>. Then press to continue...",
+      view=next_view,
+      ephemeral=True,
+    )
+
+
+class NextView(discord.ui.View):
+  def __init__(self, bot: commands.Bot):
+    super().__init__(timeout=None)
+    self.bot = bot
+
+  @discord.ui.button(
+    label="Next",
+    emoji=NEXT_EMOJI,
+    custom_id="verification.next",
+    style=discord.ButtonStyle.secondary,
+  )
+  async def next_btn(self, button: discord.ui.Button, interaction: discord.Interaction):
+    member = interaction.user
+    if not has_role(member, self.bot.admin_role_id) and has_role(member, ROLE_ID):
+      await interaction.response.send_message("You are already verified!", ephemeral=True)
+      return
+
+    expected = random.choices(BUTTONS, k=NUMBER_OF_CLICKS)
+    logger.info(
+      "Serving verification request from %s (%s) with buttons %s",
+      member,
+      member.id,
+      expected,
+    )
+
+    verify_view = VerifyView(self.bot, member, expected, interaction)
+    await interaction.response.send_message(embed=verify_view.embed, view=verify_view, ephemeral=True)
+
+
+class VerifyView(discord.ui.View):
+  def __init__(
+    self,
+    bot: commands.Bot,
+    member: discord.Member,
+    expected: list[str],
+    interaction: discord.Interaction,
+  ):
+    super().__init__(timeout=VERIFICATION_TIMEOUT)
+    self.bot = bot
+    self.member = member
+    self.expected = expected
+    self.interaction = interaction
+    self.embed = build_verification_embed(expected)
+    self.clicked = 0
+    self.failed = False
+    self.deadline = time.monotonic() + VERIFICATION_TIMEOUT
+
+    for color in BUTTONS:
+      self.add_item(self._make_button(color))
+
+  async def _scheduled_task(self, item: discord.ui.Item, interaction: discord.Interaction):
+    # Pycord normally refreshes a view's timeout after every interaction. The
+    # verification limit is ten seconds in total, so dispatch without refreshing it.
     try:
-      clicked = []
-      async for component_interaction in iter_component_interactions(event, timeout=10, check=lambda interaction: interaction.user is event.user):
-        # check if the user clicked the correct button
-        if component_interaction.custom_id.split(".")[-1] == buttons[len(clicked)]:
-          embed.set_field(len(clicked), EmbedField(f"~~⚫ {buttons[len(clicked)].capitalize()}~~", inline=True))
-          clicked.append(component_interaction.custom_id)
-          if len(clicked) == NUMBER_OF_CLICKS: break
-          yield InteractionResponse(embed=embed, components=COMPONENTS, event=component_interaction)
-        else:
-          failed = True
-          embed.title = "Incorrect button clicked! Please restart verification."
-          embed.description = DENY_EMOJI.as_emoji
-          embed.fields = None
-          yield InteractionResponse(embed=embed, components=None, event=component_interaction)
+      allow = await self.interaction_check(interaction)
+      if not allow:
+        return await self.on_check_failure(interaction)
+      await item.callback(interaction)
+    except Exception as error:
+      return await self.on_error(error, item, interaction)
 
-          logging.info(f"Verification failed for {event.user.full_name} ({event.user.id})")
-          break
-    except TimeoutError:
-      failed = True
-      embed.title = "Verification timed out! Please restart verification."
-      embed.description = DENY_EMOJI.as_emoji
-      embed.fields = None
-      await client.interaction_response_message_edit(event, embed=embed, components=None)
+  async def interaction_check(self, interaction: discord.Interaction) -> bool:
+    if interaction.user.id == self.member.id:
+      return True
+    await interaction.response.send_message("This verification is not for you.", ephemeral=True)
+    return False
 
-      logging.info(f"Verification timed out for {event.user.full_name} ({event.user.id})")
+  def _make_button(self, color: str) -> discord.ui.Button:
+    async def callback(interaction: discord.Interaction):
+      await self._handle_click(interaction, color)
 
-    if not failed:
-      embed.title = "Verification successful!"
-      embed.description = VERIFY_EMOJI.as_emoji
-      embed.fields = None
-      yield InteractionResponse(embed=embed, components=None, event=component_interaction)
+    button = discord.ui.Button(
+      label=color.capitalize(),
+      emoji=BUTTON_EMOJI[color],
+      custom_id=f"verification.{color}",
+      style=BUTTON_STYLES[color],
+    )
+    button.callback = callback
+    return button
 
-      # add the role to the user
-      await client.user_role_add(event.user, ROLE)
+  def _set_outcome(self, title: str, emoji: discord.PartialEmoji) -> None:
+    self.embed.title = title
+    self.embed.description = str(emoji)
+    self.embed.clear_fields()
 
-      logging.info(f"Verification successful for {event.user.full_name} ({event.user.id})")
+  async def _handle_click(self, interaction: discord.Interaction, color: str) -> None:
+    if time.monotonic() >= self.deadline:
+      await self.on_timeout()
+      return
 
-@TinyMod.interactions(guild=GUILD, show_for_invoking_user_only=True)
-async def unverified(client: Client, event):
-  """Purges unverified users if they have been unverified for a whole day."""
-  if not event.user.has_role(ADMIN_ROLE): return
-  message = yield "estimating..."
+    if color != self.expected[self.clicked]:
+      self.failed = True
+      self.stop()
+      self._set_outcome("Incorrect button clicked! Please restart verification.", DENY_EMOJI)
+      await interaction.response.edit_message(embed=self.embed, view=None)
+      logger.info("Verification failed for %s (%s)", self.member, self.member.id)
+      return
 
-  # get estimate of purge
-  estimate = await client.guild_prune_estimate(GUILD, days=1)
-  message = yield InteractionResponse(f"Estimating that {estimate} unverified users will be purged", message=message, event=event)
+    index = self.clicked
+    self.clicked += 1
+    self.embed.set_field_at(
+      index,
+      name=f"~~⚫ {color.capitalize()}~~",
+      value="\u200b",
+      inline=True,
+    )
 
-  # purge unverified users
-  await client.guild_prune(GUILD, days=1, reason="Unverified user purge")
+    if self.clicked < NUMBER_OF_CLICKS:
+      await interaction.response.edit_message(embed=self.embed, view=self)
+      return
 
-  yield InteractionResponse(f"Purged an estimated {estimate} unverified users", message=message, event=event)
+    self.stop()
+    self._set_outcome("Verification successful!", VERIFY_EMOJI)
+    await interaction.response.edit_message(embed=self.embed, view=None)
+    await self.member.add_roles(discord.Object(id=ROLE_ID))
+    logger.info("Verification successful for %s (%s)", self.member, self.member.id)
+
+  async def on_timeout(self) -> None:
+    if self.failed or self.clicked >= NUMBER_OF_CLICKS:
+      return
+    self.failed = True
+    self.stop()
+    self._set_outcome("Verification timed out! Please restart verification.", DENY_EMOJI)
+    await self.interaction.edit_original_response(embed=self.embed, view=None)
+    logger.info("Verification timed out for %s (%s)", self.member, self.member.id)
+
+
+class Verification(commands.Cog):
+  def __init__(self, bot: commands.Bot):
+    self.bot = bot
+    self.init_verify.guild_ids = [bot.guild_id]
+    self.unverified.guild_ids = [bot.guild_id]
+
+    self.next_view = NextView(bot)
+    self.start_view = StartView(bot, self.next_view)
+    bot.add_view(self.start_view)
+    bot.add_view(self.next_view)
+
+  @commands.slash_command(name="init_verify", description="Creates the verification button.")
+  async def init_verify(self, ctx: discord.ApplicationContext):
+    if not has_role(ctx.user, self.bot.admin_role_id):
+      return
+    await ctx.respond(
+      "Click the button below to start the verification process.",
+      view=self.start_view,
+    )
+
+  @commands.slash_command(
+    name="unverified",
+    description="Purges unverified users if they have been unverified for a whole day.",
+  )
+  async def unverified(self, ctx: discord.ApplicationContext):
+    if not has_role(ctx.user, self.bot.admin_role_id):
+      return
+
+    await ctx.respond("estimating...", ephemeral=True)
+    estimate = await ctx.guild.estimate_pruned_members(days=1)
+    await ctx.edit(content=f"Estimating that {estimate} unverified users will be purged")
+
+    await ctx.guild.prune_members(
+      days=1,
+      reason="Unverified user purge",
+      compute_prune_count=False,
+    )
+    await ctx.edit(content=f"Purged an estimated {estimate} unverified users")
+
+
+def setup(bot: commands.Bot):
+  bot.add_cog(Verification(bot))

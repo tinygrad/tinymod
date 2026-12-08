@@ -1,122 +1,240 @@
-from hata import Client, Guild, InteractionEvent, Message, Role, Emoji
-from hata.ext.slash import Button, Row, ButtonStyle
-from github import Github, Auth
+import asyncio
+import logging
+import re
 
-import os, re, logging
+import discord
+from discord.ext import commands
+from github import GithubException
 
-TinyMod: Client
-GUILD: Guild
-ADMIN_ROLE: Role
+from tinymod.common.github import get_github
+
 
 CHANNEL_ID = 1069254062131920966
-ROLE = Role.precreate(1068980606672850944)
-GITHUB = Github(auth=Auth.Token(os.environ["GH_TOKEN"]))
-ACCEPT_EMOJI = Emoji.precreate(1127803062455648316)
-DENY_EMOJI = Emoji.precreate(1128032112486912190)
+CONTRIBUTOR_ROLE_ID = 1068980606672850944
+REPOSITORY = "tinygrad/tinygrad"
+ACCEPT_EMOJI = discord.PartialEmoji(name=None, id=1127803062455648316)
+DENY_EMOJI = discord.PartialEmoji(name=None, id=1128032112486912190)
+PULL_PATTERN = re.compile(r"/pull/(\d+)")
+COMMIT_PR_PATTERN = re.compile(r"#(\d+)")
+PR_LINK_MESSAGE = "Please post the link to the PR instead."
+UNMERGED_PR_MESSAGE = "Your PR is not merged yet. Please wait for it to be merged before posting it."
 
-ACCEPT_BUTTON = Button("Accept", emoji=ACCEPT_EMOJI, custom_id="egc.accept", style=ButtonStyle.green)
-DENY_BUTTON = Button("Deny", emoji=DENY_EMOJI, custom_id="egc.deny", style=ButtonStyle.red)
-COMPONENTS = Row(ACCEPT_BUTTON, DENY_BUTTON)
 
-@TinyMod.events # type: ignore
-async def message_create(client: Client, message: Message):
-  # check channel id
-  if message.channel.id != CHANNEL_ID: return
-  # check if message is from a bot
-  if message.author.bot: return
+def extract_pull_number(content: str) -> int | None:
+  match = PULL_PATTERN.search(content)
+  return int(match.group(1)) if match is not None else None
 
-  # quick returns for messages that don't need to be manually checked
-  if message.content is None: return await client.message_delete(message)
-  # check if the message is a link to something in the tinygrad repo
-  if not ("https://github.com/tinygrad/tinygrad/" in message.content or "http://github.com/tinygrad/tinygrad/" in message.content):
-    return await client.message_delete(message)
 
-  logging.info(f"Handling potential contributor {message.author} with message {message.content}")
+def extract_commit_pr_number(commit_message: str) -> int | None:
+  match = COMMIT_PR_PATTERN.search(commit_message)
+  return int(match.group(1)) if match is not None else None
 
-  dm_channel = await client.channel_private_create(message.author)
 
-  # check if the user already has the role
-  if message.author.has_role(ROLE):
-    logging.info(f"{message.author} already has the contributor role.")
-    await client.message_create(dm_channel, "You already have the contributor role.")
-    return await client.message_delete(message)
+def extract_commit_sha(content: str) -> str:
+  return content.split("/")[-1][:40]
 
-  # check if the link is to a pr
-  if "/pull/" in message.content:
-    # get pr number
-    pr_number = re.search(r"/pull/(\d+)", message.content)
-    logging.info(f"PR number: {pr_number}")
-    if pr_number is None:
-      # send a direct message to the user
-      await client.message_create(dm_channel, "Please post the link to the PR instead.")
-      return await client.message_delete(message)
-    # check if the pr is merged
-    if not GITHUB.get_repo("tinygrad/tinygrad").get_pull(int(pr_number.group(1))).merged:
-      logging.info(f"PR {pr_number.group(1)} is not merged.")
-      # send a direct message to the user
-      await client.message_create(dm_channel, "Your PR is not merged yet. Please wait for it to be merged before posting it.")
-      return await client.message_delete(message)
-  # check if the link is a merge commit
-  elif "/commit/" in message.content:
-    # try to pull out the pr number from the commit message
-    try: commit_message = GITHUB.get_repo("tinygrad/tinygrad").get_commit(message.content.split("/")[-1][:40]).commit.message
-    except:
-      await client.message_create(dm_channel, "Please post the link to the PR instead.")
-      return await client.message_delete(message)
-    pr_number = re.search(r"#(\d+)", commit_message)
-    logging.info(f"PR number: {pr_number}")
-    # check if the pr number was found
-    if pr_number is None:
-      # send a direct message to the user
-      await client.message_create(dm_channel, "Please post the link to the PR instead.")
-      return await client.message_delete(message)
-    # check if the pr is merged
-    if not GITHUB.get_repo("tinygrad/tinygrad").get_pull(int(pr_number.group(1))).merged:
-      logging.info(f"PR {pr_number.group(1)} is not merged.")
-      # send a direct message to the user
-      await client.message_create(dm_channel, "Your PR is not merged yet. Please wait for it to be merged before posting it.")
-      return await client.message_delete(message)
-  else:
-    logging.info("Link is not a PR or commit.")
-    # send a direct message to the user
-    await client.message_create(dm_channel, "Please post the link to the PR instead.")
-    return await client.message_delete(message)
 
-  logging.info(f"User {message.author} has a valid PR. Waiting for admin approval.")
+def has_role(member, role_id: int) -> bool:
+  get_role = getattr(member, "get_role", None)
+  if get_role is not None: return get_role(role_id) is not None
+  return any(role.id == role_id for role in getattr(member, "roles", ()))
 
-  # reply with the components for admins to accept or deny
-  await client.message_create(message, "", allowed_mentions=("!replied_user",), components=COMPONENTS)
 
-@TinyMod.interactions(custom_id="egc.accept") # type: ignore
-async def egc_accept(client: Client, event: InteractionEvent):
-  # ensure that user clicking the button is an admin
-  if not event.user.has_role(ADMIN_ROLE): return
+def pull_is_merged(github, number: int) -> bool:
+  """Synchronously read merged status; run this in a worker thread."""
+  return github.get_repo(REPOSITORY).get_pull(number).merged
 
-  logging.info(f"Accepting request from {event.message.referenced_message.author}")
 
-  # give user role
-  await client.user_role_add(event.message.referenced_message.author, ROLE)
+def fetch_commit_message(github, sha: str) -> str:
+  """Synchronously read a commit message; run this in a worker thread."""
+  return github.get_repo(REPOSITORY).get_commit(sha).commit.message
 
-  # dm the user that their request was accepted
-  dm_channel = await client.channel_private_create(event.message.referenced_message.author)
+
+async def send_dm(user, content: str):
+  """Send an optional DM without letting closed DMs abort moderation."""
   try:
-    await client.message_create(dm_channel, "You're now a purple!")
-  except:
-    pass
+    dm_channel = await user.create_dm()
+    await dm_channel.send(content)
+  except discord.HTTPException:
+    logging.info("Could not send a contribution DM to %s", user, exc_info=True)
 
-  # cleanup
-  await client.message_delete(event.message.referenced_message)
-  await client.interaction_component_acknowledge(event)
-  await client.interaction_response_message_delete(event)
 
-@TinyMod.interactions(custom_id="egc.deny") # type: ignore
-async def egc_deny(client: Client, event: InteractionEvent):
-  # ensure that user clicking the button is an admin
-  if not event.user.has_role(ADMIN_ROLE): return
+async def delete_message(message):
+  if message is None: return
+  try:
+    await message.delete()
+  except discord.HTTPException:
+    logging.info("Could not delete contribution message %s", message, exc_info=True)
 
-  logging.info(f"Denying request from {event.message.referenced_message.author}")
 
-  # cleanup
-  await client.message_delete(event.message.referenced_message)
-  await client.interaction_component_acknowledge(event)
-  await client.interaction_response_message_delete(event)
+async def resolve_referenced_message(bot, interaction: discord.Interaction):
+  """Resolve a reply target from the interaction, cache, or Discord API."""
+  component_message = interaction.message
+  if component_message is None or component_message.reference is None: return None
+  reference = component_message.reference
+  resolved = reference.resolved
+  if isinstance(resolved, discord.DeletedReferencedMessage): return None
+  if resolved is not None: return resolved
+
+  cached = reference.cached_message
+  if cached is not None: return cached
+  if reference.message_id is None: return None
+
+  channel = interaction.channel
+  if channel is None or getattr(channel, "id", None) != reference.channel_id:
+    channel = bot.get_channel(reference.channel_id)
+    if channel is None:
+      try:
+        channel = await bot.fetch_channel(reference.channel_id)
+      except discord.HTTPException:
+        logging.info("Could not fetch contribution channel %s", reference.channel_id, exc_info=True)
+        return None
+  if channel is None: return None
+  try:
+    return await channel.fetch_message(reference.message_id)
+  except discord.HTTPException:
+    logging.info("Could not fetch referenced contribution message %s", reference.message_id, exc_info=True)
+    return None
+
+
+async def resolve_member(interaction: discord.Interaction, author):
+  """Turn a message author into a guild member when Discord returned a User."""
+  if isinstance(author, discord.Member): return author
+  guild = interaction.guild
+  if guild is None: return None
+  member = guild.get_member(author.id)
+  if member is not None: return member
+  try:
+    return await guild.fetch_member(author.id)
+  except discord.HTTPException:
+    logging.info("Could not fetch contributor member %s", author, exc_info=True)
+    return None
+
+
+async def cleanup_messages(interaction: discord.Interaction, referenced):
+  await delete_message(referenced)
+  await delete_message(interaction.message)
+
+
+class ContributionView(discord.ui.View):
+  def __init__(self, bot: commands.Bot):
+    super().__init__(timeout=None)
+    self.bot = bot
+
+  @discord.ui.button(
+    label="Accept",
+    emoji=ACCEPT_EMOJI,
+    custom_id="egc.accept",
+    style=discord.ButtonStyle.success,
+  )
+  async def accept(self, button: discord.ui.Button, interaction: discord.Interaction):
+    if not has_role(interaction.user, self.bot.admin_role_id): return
+    await interaction.response.defer()
+    referenced = await resolve_referenced_message(self.bot, interaction)
+    if referenced is None:
+      await cleanup_messages(interaction, None)
+      return
+
+    logging.info("Accepting request from %s", referenced.author)
+    member = await resolve_member(interaction, referenced.author)
+    if member is None:
+      logging.warning("Could not resolve contributor member for %s", referenced.author)
+      return
+    guild = interaction.guild
+    role = guild.get_role(CONTRIBUTOR_ROLE_ID) if guild is not None else None
+    await member.add_roles(role or discord.Object(id=CONTRIBUTOR_ROLE_ID))
+    await send_dm(referenced.author, "You're now a purple!")
+    await cleanup_messages(interaction, referenced)
+
+  @discord.ui.button(
+    label="Deny",
+    emoji=DENY_EMOJI,
+    custom_id="egc.deny",
+    style=discord.ButtonStyle.danger,
+  )
+  async def deny(self, button: discord.ui.Button, interaction: discord.Interaction):
+    if not has_role(interaction.user, self.bot.admin_role_id): return
+    await interaction.response.defer()
+    referenced = await resolve_referenced_message(self.bot, interaction)
+    if referenced is not None: logging.info("Denying request from %s", referenced.author)
+    await cleanup_messages(interaction, referenced)
+
+
+class EasyGitHubContribution(commands.Cog):
+  def __init__(self, bot: commands.Bot, github=None, view: ContributionView | None = None):
+    self.bot = bot
+    self._github = github
+    self.view = ContributionView(bot) if view is None else view
+
+  def _get_github(self):
+    if self._github is None: self._github = get_github()
+    return self._github
+
+  async def _reject(self, message: discord.Message, dm_text: str):
+    await send_dm(message.author, dm_text)
+    await message.delete()
+
+  @commands.Cog.listener()
+  async def on_message(self, message: discord.Message):
+    if message.channel.id != CHANNEL_ID: return
+    if message.author.bot: return
+
+    content = message.content
+    if content is None or not (
+      "https://github.com/tinygrad/tinygrad/" in content
+      or "http://github.com/tinygrad/tinygrad/" in content
+    ):
+      await message.delete()
+      return
+
+    logging.info("Handling potential contributor %s with message %s", message.author, content)
+    if has_role(message.author, CONTRIBUTOR_ROLE_ID):
+      logging.info("%s already has the contributor role.", message.author)
+      await self._reject(message, "You already have the contributor role.")
+      return
+
+    if "/pull/" in content:
+      pr_number = extract_pull_number(content)
+      if pr_number is None:
+        await self._reject(message, PR_LINK_MESSAGE)
+        return
+    elif "/commit/" in content:
+      try:
+        commit_message = await asyncio.to_thread(fetch_commit_message, self._get_github(), extract_commit_sha(content))
+      except GithubException:
+        logging.info("Could not fetch submitted merge commit", exc_info=True)
+        await self._reject(message, PR_LINK_MESSAGE)
+        return
+      pr_number = extract_commit_pr_number(commit_message)
+      if pr_number is None:
+        await self._reject(message, PR_LINK_MESSAGE)
+        return
+    else:
+      logging.info("Link is not a PR or commit.")
+      await self._reject(message, PR_LINK_MESSAGE)
+      return
+
+    logging.info("PR number: %s", pr_number)
+    try:
+      merged = await asyncio.to_thread(pull_is_merged, self._get_github(), pr_number)
+    except GithubException:
+      logging.info("Could not fetch submitted PR %s", pr_number, exc_info=True)
+      await self._reject(message, PR_LINK_MESSAGE)
+      return
+    if not merged:
+      logging.info("PR %s is not merged.", pr_number)
+      await self._reject(message, UNMERGED_PR_MESSAGE)
+      return
+
+    logging.info("User %s has a valid PR. Waiting for admin approval.", message.author)
+    await message.reply(
+      content="",
+      allowed_mentions=discord.AllowedMentions(replied_user=False),
+      view=self.view,
+    )
+
+
+def setup(bot: commands.Bot):
+  cog = EasyGitHubContribution(bot)
+  bot.add_cog(cog)
+  bot.add_view(cog.view)

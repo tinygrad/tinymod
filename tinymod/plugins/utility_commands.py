@@ -1,29 +1,40 @@
-from hata import Client, Guild, Role
-from hata.ext.slash import abort
+import logging
 
-TinyMod: Client
-GUILD: Guild
-ADMIN_ROLE: Role
+import discord
+from discord.ext import commands
 
-@TinyMod.interactions(guild=GUILD, show_for_invoking_user_only=True)
-async def vcjump(client, event, channel: ("channel_id", "Channel ID to jump to")):
-  """Moves all users in the voice channel that you are in to another voice channel."""
-  if not channel: abort("You must provide a channel ID to jump to.")
-  if not isinstance(channel, int): abort("Channel ID must be an integer.")
+from tinymod.bot import TinyMod
 
-  # ensure that user is an admin
-  if not event.user.has_role(ADMIN_ROLE): abort("You must be an admin to use this command.")
 
-  # ensure that user is in a voice channel
-  voice_state = event.guild.voice_states.get(event.user.id, None)
-  if not voice_state: abort("You must be in a voice channel to use this command.")
+class UtilityCommands(commands.Cog):
+  def __init__(self, bot: TinyMod):
+    self.bot = bot
 
-  # try to move all users in the voice channel to the new channel
-  # skip users that cannot be moved
-  for _ in range(3):
-    for user in voice_state.channel.iter_voice_users():
-      try:
-        await client.user_voice_move(user, (event.guild.id, channel))
-      except: pass
+  @commands.slash_command(description="Moves everyone in your voice channel to another voice channel.")
+  async def vcjump(
+    self,
+    ctx: discord.ApplicationContext,
+    channel: discord.Option(discord.VoiceChannel, "Voice channel to jump to"),
+  ):
+    if ctx.user.get_role(self.bot.admin_role_id) is None:
+      await ctx.respond("You must be an admin to use this command.", ephemeral=True)
+      return
 
-  return f"Moved all users in {voice_state.channel:m} to <#{channel}>."
+    voice_state = ctx.user.voice
+    if voice_state is None or voice_state.channel is None:
+      await ctx.respond("You must be in a voice channel to use this command.", ephemeral=True)
+      return
+
+    source_channel = voice_state.channel
+    for _ in range(3):
+      for member in list(source_channel.members):
+        try:
+          await member.move_to(channel, reason=f"Voice channel jump requested by {ctx.user}")
+        except discord.HTTPException:
+          logging.debug("Unable to move %s to %s", member, channel, exc_info=True)
+
+    await ctx.respond(f"Moved all users in {source_channel.mention} to {channel.mention}.")
+
+
+def setup(bot: TinyMod):
+  bot.add_cog(UtilityCommands(bot))
