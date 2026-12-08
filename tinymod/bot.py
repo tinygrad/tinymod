@@ -36,8 +36,11 @@ class TinyMod(discord.Bot):
     self.guild_id = guild_id
     self.admin_role_id = admin_role_id
     self.extensions_to_load = tuple(discover_extensions() if extensions is None else extensions)
+    self._setup_complete = False
 
   async def setup_hook(self):
+    if self._setup_complete:
+      return
     for extension in self.extensions_to_load:
       self.load_extension(extension)
       logging.info("Loaded plugin: %s", extension)
@@ -48,6 +51,13 @@ class TinyMod(discord.Bot):
       setup = getattr(cog, "async_setup", None)
       if setup is not None:
         await setup()
+    self._setup_complete = True
+
+  async def start(self, token: str, *, reconnect: bool = True):
+    # Unlike discord.py, Pycord 2.8 does not invoke setup_hook during login.
+    # Load extensions explicitly before opening the gateway connection.
+    await self.setup_hook()
+    await super().start(token, reconnect=reconnect)
 
   async def close(self):
     for cog in self.cogs.values():
