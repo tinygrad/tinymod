@@ -2,7 +2,7 @@ from hata import Client, Guild, Channel, Role, KOKORO
 from hata.ext.slash import InteractionResponse
 from scarletio import get_event_loop
 
-import logging, os
+import logging, os, sys
 from pathlib import Path
 from datetime import datetime, timezone
 
@@ -12,6 +12,7 @@ ADMIN_ROLE: Role
 
 REPO_DIR = Path("persist") / "tinygrad"
 REPO = "https://github.com/tinygrad/tinygrad.git"
+WEEKLY_COMMITS_TABLE = Path(__file__).resolve().parents[2] / "tools" / "weekly_commits_table.py"
 
 CHANNEL = Channel.precreate(os.getenv("CC_CHANNEL_ID", 1215699423527698483))
 
@@ -38,9 +39,9 @@ async def ensure_curr_repo():
 async def get_commit_table():
   await ensure_curr_repo()
 
-  # run python extra/weekly_commit_table.py and capture output
+  # run the vendored commit table script and capture output
   logging.info("Generating commit table...")
-  p = await get_event_loop().subprocess_shell("python extra/weekly_commits_table.py", cwd=REPO_DIR)
+  p = await get_event_loop().subprocess_exec(sys.executable, str(WEEKLY_COMMITS_TABLE), cwd=REPO_DIR)
   stdout, _ = await p.communicate()
   content = stdout.decode()
 
