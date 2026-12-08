@@ -12,8 +12,8 @@ from tinymod.common.github import get_github
 CHANNEL_ID = 1069254062131920966
 CONTRIBUTOR_ROLE_ID = 1068980606672850944
 REPOSITORY = "tinygrad/tinygrad"
-ACCEPT_EMOJI = discord.PartialEmoji(name=None, id=1127803062455648316)
-DENY_EMOJI = discord.PartialEmoji(name=None, id=1128032112486912190)
+ACCEPT_EMOJI = discord.PartialEmoji(name=None, id=1127803062455648316, animated=True)
+DENY_EMOJI = discord.PartialEmoji(name=None, id=1128032112486912190, animated=True)
 PULL_PATTERN = re.compile(r"/pull/(\d+)")
 COMMIT_PR_PATTERN = re.compile(r"#(\d+)")
 PR_LINK_MESSAGE = "Please post the link to the PR instead."

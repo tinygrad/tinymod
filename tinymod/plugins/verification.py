@@ -10,9 +10,9 @@ NUMBER_OF_CLICKS = 3
 VERIFICATION_TIMEOUT = 10
 ROLE_ID = 1068999934516408380
 
-VERIFY_EMOJI = discord.PartialEmoji(name="verify", id=1127803062455648316)
-NEXT_EMOJI = discord.PartialEmoji(name="next", id=1128034829020180541)
-DENY_EMOJI = discord.PartialEmoji(name="deny", id=1128032112486912190)
+VERIFY_EMOJI = discord.PartialEmoji(name="verify", id=1127803062455648316, animated=True)
+NEXT_EMOJI = discord.PartialEmoji(name="next", id=1128034829020180541, animated=True)
+DENY_EMOJI = discord.PartialEmoji(name="deny", id=1128032112486912190, animated=True)
 
 BUTTONS = ["red", "green", "blue"]
 BUTTON_EMOJI = {"red": "🔴", "green": "🟢", "blue": "🔵"}
