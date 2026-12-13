@@ -7,7 +7,7 @@ from discord.ext import commands
 
 
 NUMBER_OF_CLICKS = 3
-VERIFICATION_TIMEOUT = 10
+VERIFICATION_TIMEOUT = 60
 ROLE_ID = 1068999934516408380
 
 VERIFY_EMOJI = discord.PartialEmoji(name="verify", id=1127803062455648316, animated=True)
@@ -110,7 +110,7 @@ class VerifyView(discord.ui.View):
 
   async def _scheduled_task(self, item: discord.ui.Item, interaction: discord.Interaction):
     # Pycord normally refreshes a view's timeout after every interaction. The
-    # verification limit is ten seconds in total, so dispatch without refreshing it.
+    # verification limit applies to the whole challenge, so do not refresh it.
     try:
       allow = await self.interaction_check(interaction)
       if not allow:
@@ -144,8 +144,11 @@ class VerifyView(discord.ui.View):
     self.embed.clear_fields()
 
   async def _handle_click(self, interaction: discord.Interaction, color: str) -> None:
+    if self.failed or self.clicked >= NUMBER_OF_CLICKS:
+      await interaction.response.send_message("This verification has ended. Please restart verification.", ephemeral=True)
+      return
     if time.monotonic() >= self.deadline:
-      await self.on_timeout()
+      await self._expire(interaction)
       return
 
     if color != self.expected[self.clicked]:
@@ -175,14 +178,23 @@ class VerifyView(discord.ui.View):
     await self.member.add_roles(discord.Object(id=ROLE_ID))
     logger.info("Verification successful for %s (%s)", self.member, self.member.id)
 
-  async def on_timeout(self) -> None:
+  async def _expire(self, interaction: discord.Interaction | None = None) -> None:
     if self.failed or self.clicked >= NUMBER_OF_CLICKS:
+      if interaction is not None:
+        await interaction.response.send_message("This verification has ended. Please restart verification.", ephemeral=True)
       return
     self.failed = True
     self.stop()
     self._set_outcome("Verification timed out! Please restart verification.", DENY_EMOJI)
-    await self.interaction.edit_original_response(embed=self.embed, view=None)
+    if interaction is not None:
+      # Acknowledge the component interaction that raced the deadline.
+      await interaction.response.edit_message(embed=self.embed, view=None)
+    else:
+      await self.interaction.edit_original_response(embed=self.embed, view=None)
     logger.info("Verification timed out for %s (%s)", self.member, self.member.id)
+
+  async def on_timeout(self) -> None:
+    await self._expire()
 
 
 class Verification(commands.Cog):
