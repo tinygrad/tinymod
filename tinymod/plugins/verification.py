@@ -37,10 +37,9 @@ def build_verification_embed(expected: list[str]) -> discord.Embed:
 
 
 class StartView(discord.ui.View):
-  def __init__(self, bot: commands.Bot, next_view: "NextView | None" = None):
+  def __init__(self, bot: commands.Bot):
     super().__init__(timeout=None)
     self.bot = bot
-    self.next_view = next_view
 
   @discord.ui.button(
     label="Start Verification",
@@ -50,7 +49,9 @@ class StartView(discord.ui.View):
   )
   async def start(self, button: discord.ui.Button, interaction: discord.Interaction):
     await interaction.response.defer()
-    next_view = self.next_view if self.next_view is not None else NextView(self.bot)
+    # Ephemeral sends get a 15-minute timeout from Pycord. Do not mutate the
+    # globally registered persistent fallback by sending that same instance.
+    next_view = NextView(self.bot)
     await interaction.followup.send(
       "Ensure that you have read and understood everything in <#1068979651336216706>. Then press to continue...",
       view=next_view,
@@ -204,7 +205,7 @@ class Verification(commands.Cog):
     self.unverified.guild_ids = [bot.guild_id]
 
     self.next_view = NextView(bot)
-    self.start_view = StartView(bot, self.next_view)
+    self.start_view = StartView(bot)
     bot.add_view(self.start_view)
     bot.add_view(self.next_view)
 

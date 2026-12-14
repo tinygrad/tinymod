@@ -79,3 +79,18 @@ class TinyMod(discord.Bot):
       await ctx.respond("Something broke! Ping <@359455849812328449>", ephemeral=True)
     except discord.HTTPException:
       logging.exception("Failed to report application command error")
+
+  async def on_view_error(self, error: Exception, item: discord.ui.Item, interaction: discord.Interaction):
+    logging.error(
+      "Unhandled error in component %s",
+      getattr(item, "custom_id", None),
+      exc_info=(type(error), error, error.__traceback__),
+    )
+    message = "Something broke! Ping <@359455849812328449>"
+    try:
+      if interaction.response.is_done():
+        await interaction.followup.send(message, ephemeral=True)
+      else:
+        await interaction.response.send_message(message, ephemeral=True)
+    except discord.HTTPException:
+      logging.exception("Failed to report component error")
